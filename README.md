@@ -11,15 +11,12 @@ Bài tập lớn môn Khai phá dữ liệu (CO3029), đề tài 01. Dữ liệu
 
 ## Cài đặt và chạy Dashboard
 
-Mở PowerShell tại thư mục dự án và chạy lần lượt:
-
-```powershell
+```
 cd D:\Data_mining\telco-churn-btl-main
-py -3.12 -m venv .venv
-Set-ExecutionPolicy -Scope Process Bypass
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+python -m streamlit run app.py
 ```
 
 Đặt file `WA_Fn-UseC_-Telco-Customer-Churn.csv` vào thư mục `data/` (nếu chưa có thì tải từ Kaggle ở trên).
