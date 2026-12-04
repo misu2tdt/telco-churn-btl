@@ -3,9 +3,10 @@
 Chạy từ thư mục gốc:
     streamlit run app.py
 
-Dashboard dùng đúng pipeline trong ``telco_prep.py``. Nếu artifact được tạo bởi
-``python -m models.train_models`` thì sẽ nạp artifact đó; nếu chưa có, app tự
-fit lại Random Forest đã được chọn trong báo cáo Phần 3.
+Dashboard dùng đúng pipeline trong ``telco_prep.py``. Nạp ``models/churn.joblib``
+(tạo bởi ``python -m models.train_models``); nếu chưa có, app tự huấn luyện lại đúng
+cấu hình Random Forest của Phần 2. Giải thích và mức rủi ro dùng ``models/evaluation.py``
+(Phần 3) và ``models/explain_assets.joblib`` nếu có.
 """
 from __future__ import annotations
 
@@ -17,15 +18,16 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import FunctionTransformer
 
 import telco_prep as tp
+from models.evaluation import explain, oof_proba, risk_cutoffs, risk_level
+from models.train_models import make_pipeline
 
 
 ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "data" / "WA_Fn-UseC_-Telco-Customer-Churn.csv"
 ARTIFACT_PATH = ROOT / "models" / "churn.joblib"
+ASSETS_PATH = ROOT / "models" / "explain_assets.joblib"
 THRESHOLD_FALLBACK = 0.296409
 MODEL_PARAMS = {"max_depth": 12, "min_samples_leaf": 20, "n_estimators": 100}
 
@@ -44,24 +46,37 @@ def vi(value: object) -> str:
 @st.cache_resource(show_spinner="Đang nạp mô hình...")
 def load_bundle() -> dict:
     if ARTIFACT_PATH.exists():
-        return joblib.load(ARTIFACT_PATH)
+        bundle = joblib.load(ARTIFACT_PATH)
+        bundle["source"] = "models/churn.joblib"
+        return bundle
 
-    # Fallback này tái lập đúng lựa chọn trong results/modeling/report.md.
+    # Fallback: dựng lại đúng cấu hình Random Forest của Phần 2 (cùng hàm make_pipeline,
+    # gồm cả n_services và tenure_group) để kết quả khớp báo cáo.
     raw = tp.load_data(str(DATA_PATH))
     X_train, _, y_train, _ = tp.split_data(raw)
-    model = RandomForestClassifier(random_state=tp.RANDOM_STATE, n_jobs=2, **MODEL_PARAMS)
-    # make_pipeline("Random Forest", "full", ...) trong Phần 2 loại n_services
-    # và tenure_group, vì đây là hai thuộc tính dẫn xuất không thuộc 16 cột gốc.
-    excluded = set(tp.NUMERIC_COLS + tp.CATEGORICAL_COLS + tp.BINARY_PASSTHROUGH) - set(tp.FULL_INPUTS)
-    pipeline = tp.with_model(model, drop_cols=excluded)
-    pipeline.set_params(prepare=FunctionTransformer(tp.modeling_features, kw_args={"reduced": False}))
-    pipeline.fit(X_train, y_train)
+    pipeline = make_pipeline("Random Forest", "full", MODEL_PARAMS).fit(X_train, y_train)
     return {
         "pipeline": pipeline,
         "threshold": THRESHOLD_FALLBACK,
         "input_columns": tp.FULL_INPUTS,
         "model": "Random Forest",
         "feature_set": "full",
+        "source": "huấn luyện lại (chưa có models/churn.joblib)",
+    }
+
+
+@st.cache_resource(show_spinner="Đang chuẩn bị phần giải thích...")
+def load_assets(_bundle: dict) -> dict:
+    """Ngưỡng các mức rủi ro và dữ liệu nền cho SHAP (do notebook Phần 3 tạo)."""
+    if ASSETS_PATH.exists():
+        return joblib.load(ASSETS_PATH)
+    raw = tp.load_data(str(DATA_PATH))
+    X_train, _, y_train, _ = tp.split_data(raw)
+    X_in = X_train[_bundle["input_columns"]]
+    return {
+        "cutoffs": risk_cutoffs(oof_proba(_bundle["pipeline"], X_in, y_train)),
+        "threshold": float(_bundle["threshold"]),
+        "background": X_in.sample(200, random_state=tp.RANDOM_STATE),
     }
 
 
@@ -83,14 +98,15 @@ def metric_card(label: str, value: str, help_text: str = "") -> None:
     st.metric(label, value, help=help_text or None)
 
 
-def risk_band(probability: float, threshold: float) -> tuple[str, str]:
-    if probability >= max(threshold, 0.60):
-        return "Rất cao", "#b91c1c"
-    if probability >= threshold:
-        return "Cao", "#d97706"
-    if probability >= threshold * 0.6:
-        return "Theo dõi", "#2563eb"
-    return "Thấp", "#15803d"
+RISK_COLORS = {"Rất cao": "#b91c1c", "Cao": "#d97706", "Trung bình": "#ca8a04",
+               "Theo dõi": "#2563eb", "Thấp": "#15803d"}
+
+
+def risk_band(probability: float, threshold: float, cutoffs: list[float]) -> tuple[str, str]:
+    """5 mức rủi ro như Phần 3: top 10% / 10–20% / 20–30% theo xác suất ngoài fold trên train,
+    'Theo dõi' = dưới top 30% nhưng vượt ngưỡng, còn lại 'Thấp'."""
+    band = risk_level(probability, cutoffs, threshold)
+    return band, RISK_COLORS[band]
 
 
 def make_recommendations(customer: pd.Series, probability: float, threshold: float) -> list[str]:
@@ -112,30 +128,7 @@ def make_recommendations(customer: pd.Series, probability: float, threshold: flo
     return actions
 
 
-def local_explanation(bundle: dict, customer: pd.DataFrame) -> tuple[pd.DataFrame, str]:
-    """Trả về đóng góp cục bộ; SHAP là phương pháp chính, fallback vẫn minh bạch."""
-    pipeline = bundle["pipeline"]
-    model = pipeline.named_steps["model"]
-    transformed = pipeline[:-1].transform(customer)
-    names = tp.feature_names(pipeline)
-    try:
-        import shap
-
-        values = shap.TreeExplainer(model)(transformed).values
-        if values.ndim == 3:
-            values = values[0, :, 1]
-        else:
-            values = values[0]
-        method = "SHAP (đóng góp vào xác suất churn)"
-    except Exception:
-        # Không làm mất chức năng dự đoán nếu SHAP không tương thích phiên bản.
-        values = np.asarray(transformed[0]).ravel() * model.feature_importances_
-        method = "Đóng góp xấp xỉ (SHAP chưa khả dụng trong môi trường này)"
-    table = pd.DataFrame({"feature": names, "contribution": values})
-    return table.iloc[table["contribution"].abs().argsort()[::-1]].head(10), method
-
-
-def overview_page(bundle: dict, scored: pd.DataFrame) -> None:
+def overview_page(bundle: dict, assets: dict, scored: pd.DataFrame) -> None:
     st.title("Theo dõi khách hàng có nguy cơ rời mạng")
     st.caption("Tổng quan nhanh để biết quy mô rủi ro và nhóm cần liên hệ trước")
     threshold = float(bundle["threshold"])
@@ -159,13 +152,15 @@ def overview_page(bundle: dict, scored: pd.DataFrame) -> None:
 
     st.subheader("Top khách hàng cần liên hệ")
     action = scored[scored["predicted_churn"].eq(1)].copy()
-    action["Mức rủi ro"] = action["churn_probability"].map(lambda p: risk_band(p, threshold)[0])
-    show_cols = ["customerID", "Contract", "InternetService", "PaymentMethod", "churn_probability", "Mức rủi ro"]
-    st.dataframe(action.sort_values("churn_probability", ascending=False)[show_cols].head(10), hide_index=True,
-                 column_config={"churn_probability": st.column_config.ProgressColumn("Xác suất churn", min_value=0, max_value=1, format="%.1f%%")})
+    action["Mức rủi ro"] = action["churn_probability"].map(lambda p: risk_band(p, threshold, assets["cutoffs"])[0])
+    action["proba_pct"] = action["churn_probability"] * 100
+    show_cols = ["customerID", "Contract", "InternetService", "PaymentMethod", "proba_pct", "Mức rủi ro"]
+    st.dataframe(action.sort_values("proba_pct", ascending=False)[show_cols].head(10), hide_index=True,
+                 column_config={"proba_pct": st.column_config.ProgressColumn("Xác suất churn", min_value=0, max_value=100, format="%.1f%%")})
+    st.caption("Chấm điểm trên toàn bộ 7.043 khách (gồm cả tập huấn luyện). Chỉ số đánh giá khách quan của mô hình: xem Phần 3 (tập kiểm tra).")
 
 
-def prediction_page(bundle: dict) -> None:
+def prediction_page(bundle: dict, assets: dict) -> None:
     st.title("Dự đoán một khách hàng")
     st.write("Nhập đúng thông tin hiện tại của khách hàng. Các phép làm sạch, tạo thuộc tính và mã hóa được thực hiện trong pipeline dùng chung.")
     with st.form("customer_form"):
@@ -199,7 +194,7 @@ def prediction_page(bundle: dict) -> None:
             st.error(f"Không thể dự đoán: {exc}")
             return
         probability, threshold = float(result["probability"]), float(bundle["threshold"])
-        band, color = risk_band(probability, threshold)
+        band, color = risk_band(probability, threshold, assets["cutoffs"])
         st.divider()
         left, right = st.columns([1, 2])
         with left:
@@ -214,15 +209,21 @@ def prediction_page(bundle: dict) -> None:
             st.plotly_chart(gauge, use_container_width=True)
         st.subheader("Giải thích dự đoán")
         try:
-            explanation, method = local_explanation(bundle, customer)
-            explanation["tác động"] = np.where(explanation["contribution"] >= 0, "Tăng rủi ro", "Giảm rủi ro")
-            explanation["feature"] = explanation["feature"].str.replace("_", " · ", regex=False)
-            fig = px.bar(explanation.sort_values("contribution"), x="contribution", y="feature", color="tác động",
+            out = explain(bundle["pipeline"], customer, assets["background"], threshold=threshold,
+                          cutoffs=assets["cutoffs"], top_k=10)
+            expl = pd.DataFrame(out["top_factors"])
+            n_srv = int((customer.iloc[0][SERVICE_COLS] == "Yes").sum())
+            expl["value"] = [n_srv if f == "n_services" else v for f, v in zip(expl["feature"], expl["value"])]
+            expl["label"] = [f"{f} = {vi(v)}" for f, v in zip(expl["feature"], expl["value"])]
+            expl["tác động"] = np.where(expl["shap"] >= 0, "Tăng rủi ro", "Giảm rủi ro")
+            fig = px.bar(expl.sort_values("shap"), x="shap", y="label", color="tác động",
                          color_discrete_map={"Tăng rủi ro": "#dc2626", "Giảm rủi ro": "#16a34a"}, orientation="h",
-                         labels={"contribution": "Đóng góp", "feature": "Đặc trưng", "tác động": ""})
+                         labels={"shap": f"Đóng góp vào xác suất churn (SHAP, đơn vị {out['shap_unit']})",
+                                 "label": "Thuộc tính", "tác động": ""})
             fig.update_layout(height=380, margin=dict(t=10, b=10, l=10, r=10))
             st.plotly_chart(fig, use_container_width=True)
-            st.caption(method)
+            st.caption("Đã gộp các cột one-hot về thuộc tính gốc; tenure_group gộp vào tenure. "
+                       "SHAP giải thích mô hình, không chứng minh quan hệ nhân quả.")
         except Exception as exc:
             st.info(f"Chưa hiển thị được giải thích cục bộ: {exc}")
         st.subheader("Đề xuất chăm sóc")
@@ -235,14 +236,15 @@ def main() -> None:
     st.sidebar.title("Telco Customer Churn")
     st.sidebar.caption("Streamlit Dashboard")
     bundle = load_bundle()
+    assets = load_assets(bundle)
     raw = load_raw()
     scored = score_all(bundle, raw)
     page = st.sidebar.radio("Điều hướng", ["Tổng quan", "Dự đoán cá nhân"])
     st.sidebar.divider()
-    st.sidebar.caption(f"Mô hình: {bundle.get('model', 'Random Forest')}\n\nNgưỡng: {bundle['threshold']:.6f}\n\nDữ liệu: {len(raw):,} khách")
-    if page == "Tổng quan": overview_page(bundle, scored)
-    elif page == "Dự đoán cá nhân": prediction_page(bundle)
-    else: prediction_page(bundle)
+    st.sidebar.caption(f"Mô hình: {bundle.get('model', 'Random Forest')}\n\nNguồn: {bundle.get('source', '')}\n\n"
+                       f"Ngưỡng: {bundle['threshold']:.6f}\n\nDữ liệu: {len(raw):,} khách")
+    if page == "Tổng quan": overview_page(bundle, assets, scored)
+    else: prediction_page(bundle, assets)
 
 
 if __name__ == "__main__":
